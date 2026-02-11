@@ -3,6 +3,27 @@ import pandas as pd
 from datetime import datetime
 import os
 import ast
+import numpy as np
+import plotly.graph_objects as go
+import plotly.express as px
+import json
+import warnings
+from io import BytesIO
+warnings.filterwarnings('ignore')
+
+# Optional imports for advanced export
+try:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+    PDF_AVAILABLE = True
+except ImportError:
+    PDF_AVAILABLE = False
+
+try:
+    import openpyxl
+    EXCEL_AVAILABLE = True
+except ImportError:
+    EXCEL_AVAILABLE = False
 
 
 def detect_column(df, keywords):
@@ -73,16 +94,547 @@ def parse_categories(val):
     return [str(val)]
 
 
+# ============================================================================
+# HELPER FUNCTIONS FOR ADVANCED VIEWS (GOV & RECRUITER)
+# ============================================================================
+def extract_primary_category(val):
+    """Extract primary category from various formats"""
+    # Handle lists first to avoid ambiguity with pd.isna() on numpy arrays/lists
+    if isinstance(val, list):
+        if len(val) > 0:
+            return str(val[0])
+        return 'Other'
+
+    if pd.isna(val) or val == '':
+        return 'Other'
+    
+    # If it's a string representation of a list
+    if isinstance(val, str):
+        try:
+            # Try to parse as JSON or list
+            if val.startswith('[') and val.endswith(']'):
+                parsed = ast.literal_eval(val)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    item = parsed[0]
+                    if isinstance(item, dict):
+                        return item.get('category', 'Other')
+                    return str(item)
+            # Try splitting by common separators
+            for sep in ['|', ';', ',']:
+                if sep in val:
+                    return val.split(sep)[0].strip()
+        except:
+            pass
+            
+    return str(val)
+
+def calculate_employment_heatmap_data(_df):
+    """Generate employment heatmap data by sector and time period."""
+    if 'year_month' not in _df.columns:
+        return pd.DataFrame()
+        
+    heatmap_data = _df.groupby(['year_month', 'primary_category']).agg({
+        'job_id': 'count',
+        'salary': 'mean'
+    }).reset_index()
+    
+    heatmap_data.columns = ['Period', 'Sector', 'Posting_Count', 'Avg_Salary']
+    heatmap_data['Period'] = heatmap_data['Period'].astype(str)
+    
+    return heatmap_data
+
+def calculate_skill_gaps(_df):
+    """Analyze current market skills vs. emerging needs."""
+    if len(_df) == 0 or _df.empty:
+        return {}, {}
+    
+    # Use title and categories for skill extraction
+    text_col = 'title' if 'title' in _df.columns else _df.columns[0]
+    cat_col = 'categories' if 'categories' in _df.columns else None
+    
+    searchable_text = _df[text_col].fillna('').str.lower()
+    if cat_col:
+        searchable_text += ' ' + _df[cat_col].astype(str).str.lower()
+    
+    # Extract skills (simplified list)
+    common_skills = {
+        'Python': searchable_text.str.contains('python', case=False).sum(),
+        'Java': searchable_text.str.contains('java', case=False).sum(),
+        'JavaScript': searchable_text.str.contains('javascript|node', case=False).sum(),
+        'SQL': searchable_text.str.contains('sql|database', case=False).sum(),
+        'Cloud': searchable_text.str.contains('aws|azure|gcp|cloud', case=False).sum(),
+        'Data': searchable_text.str.contains('data|analytics', case=False).sum(),
+        'AI/ML': searchable_text.str.contains('ai|machine learning', case=False).sum(),
+    }
+    
+    emerging_skills = {
+        'Cloud': common_skills['Cloud'],
+        'AI/ML': common_skills['AI/ML'],
+        'Data': common_skills['Data'],
+        'DevOps': searchable_text.str.contains('devops|docker', case=False).sum(),
+        'Cybersecurity': searchable_text.str.contains('security|cyber', case=False).sum(),
+    }
+    
+    return common_skills, emerging_skills
+
+def calculate_labor_shortage_index(_df):
+    """Calculate Labor Shortage Index for government users."""
+    shortage_index = {}
+    
+    if 'primary_category' not in _df.columns:
+        return {}
+        
+    for sector in _df['primary_category'].unique():
+        sector_data = _df[_df['primary_category'] == sector]
+        
+        # Simplified metrics based on available data
+        posting_count = len(sector_data)
+        posting_score = min((posting_count / len(_df)) * 200, 100)
+        
+        # Salary impact (higher salary -> higher demand/shortage)
+        avg_salary = sector_data['salary'].mean() if 'salary' in sector_data.columns else 0
+        salary_score = min((avg_salary / 5000) * 50, 50)
+        
+        # Views/Apps if available
+        views_score = 50 # Default
+        if 'views' in sector_data.columns:
+            avg_views = sector_data['views'].mean()
+            views_score = max(100 - min((avg_views / 100) * 50, 100), 0)
+            
+        index = (posting_score * 0.4 + salary_score * 0.3 + views_score * 0.3)
+        shortage_index[sector] = round(index, 2)
+    
+    return dict(sorted(shortage_index.items(), key=lambda x: x[1], reverse=True))
+
+def create_employment_heatmap(heatmap_data):
+    """Create interactive employment heatmap."""
+    if len(heatmap_data) == 0:
+        return go.Figure()
+    
+    pivot_data = heatmap_data.pivot_table(
+        values='Posting_Count',
+        index='Sector',
+        columns='Period',
+        fill_value=0
+    )
+    
+    fig = go.Figure(data=go.Heatmap(
+        z=pivot_data.values,
+        x=pivot_data.columns,
+        y=pivot_data.index,
+        colorscale='YlOrRd'
+    ))
+    
+    fig.update_layout(
+        title='Employment Heatmap',
+        height=500,
+        template='plotly_white'
+    )
+    return fig
+
+def create_labor_shortage_gauge(shortage_index, sector):
+    """Create gauge chart for Labor Shortage Index."""
+    value = shortage_index.get(sector, 50)
+    
+    fig = go.Figure(go.Indicator(
+        mode="gauge+number",
+        value=value,
+        title={'text': f"Shortage Index - {sector}"},
+        gauge={'axis': {'range': [None, 100]},
+               'bar': {'color': "#f57c00"}}
+    ))
+    fig.update_layout(height=300)
+    return fig
+
+def create_trend_with_ma(df, window=3):
+    """Create trend analysis."""
+    if 'year_month' not in df.columns:
+        return go.Figure()
+        
+    trend_data = df.groupby('year_month').size().reset_index(name='count')
+    trend_data['year_month'] = trend_data['year_month'].astype(str)
+    trend_data['ma'] = trend_data['count'].rolling(window=window, center=True).mean()
+    
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=trend_data['year_month'], y=trend_data['count'], mode='lines+markers', name='Actual'))
+    fig.add_trace(go.Scatter(x=trend_data['year_month'], y=trend_data['ma'], mode='lines', name='Moving Avg', line=dict(dash='dash')))
+    
+    fig.update_layout(title='Job Postings Trend', height=400)
+    return fig
+
+def prepare_dataframe_for_advanced_views(df):
+    """Ensure standard columns exist for advanced views"""
+    # 1. Salary
+    if 'average_salary' in df.columns:
+        df['salary'] = df['average_salary']
+    elif '_parsed_salary' in df.columns:
+        df['salary'] = df['_parsed_salary']
+    else:
+        df['salary'] = 0
+        
+    # 2. Categories / Sector
+    if 'primary_category' not in df.columns:
+        if '_parsed_categories' in df.columns:
+            df['primary_category'] = df['_parsed_categories'].apply(extract_primary_category)
+        elif 'categories' in df.columns:
+            df['primary_category'] = df['categories'].apply(extract_primary_category)
+        elif 'industry' in df.columns:
+            df['primary_category'] = df['industry']
+        else:
+            df['primary_category'] = 'Unspecified'
+            
+    # 3. Dates
+    date_col = detect_column(df, ["expiryDate", "closing", "deadline", "end_date", "newPostingDate", "postingDate"])
+    if date_col:
+        df['date_obj'] = pd.to_datetime(df[date_col], errors='coerce')
+        df['year'] = df['date_obj'].dt.year
+        df['year_month'] = df['date_obj'].dt.to_period('M')
+    else:
+        # Create dummy dates if missing
+        df['year_month'] = '2023-01'
+        
+    # 4. Views and Apps (if available)
+    if 'metadata_totalNumberOfView' in df.columns:
+        df['views'] = pd.to_numeric(df['metadata_totalNumberOfView'], errors='coerce').fillna(0)
+    else:
+        df['views'] = 0
+        
+    if 'metadata_totalNumberJobApplication' in df.columns:
+        df['apps'] = pd.to_numeric(df['metadata_totalNumberJobApplication'], errors='coerce').fillna(0)
+    else:
+        df['apps'] = 0
+        
+    # 5. ID
+    df['job_id'] = range(len(df))
+    
+    # Apply data quality rules
+    df = apply_data_quality_rules(df)
+    
+    return df
+
+def render_government_view(df):
+    st.title("🏛️ Government Agency Dashboard")
+    st.info("Macro-economic view: Labor shortages, wage trends, and sector health.")
+    
+    # 🔍 Apply Filters
+    df = render_sidebar_filters(df, prefix="gov")
+    
+    # KPIs
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Total Postings", f"{len(df):,}")
+    
+    avg_salary = df['salary'].mean() if 'salary' in df.columns else 0
+    col2.metric("Avg Salary", f"SGD {avg_salary:,.0f}")
+    
+    active_sectors = df['primary_category'].nunique() if 'primary_category' in df.columns else 0
+    col3.metric("Active Sectors", active_sectors)
+    
+    # Show Data Quality Metrics
+    render_data_quality_metrics()
+    
+    st.markdown("---")
+    
+    # 1. Labor Shortage
+    st.subheader("🚨 Labor Shortage Index")
+    shortage_index = calculate_labor_shortage_index(df)
+    
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        if shortage_index:
+            sector = st.selectbox("Select Sector", list(shortage_index.keys()))
+            st.write("Top Shortages:")
+            
+            # Show top 5 in a cleaner table format
+            top_shortage = pd.DataFrame(list(shortage_index.items()), columns=['Sector', 'Index']).sort_values('Index', ascending=False).head(5)
+            st.dataframe(top_shortage, hide_index=True)
+        else:
+            sector = "N/A"
+            st.write("No sector data available")
+            
+    with c2:
+        fig = create_labor_shortage_gauge(shortage_index, sector)
+        st.plotly_chart(fig, use_container_width=True)
+        
+    st.markdown("---")
+    
+    # 2. Heatmap
+    st.subheader("🔥 Employment Heatmap")
+    heatmap_data = calculate_employment_heatmap_data(df)
+    fig_heat = create_employment_heatmap(heatmap_data)
+    st.plotly_chart(fig_heat, use_container_width=True)
+    
+    st.markdown("---")
+    
+    # 3. Trends (Enhanced with Sector breakdown)
+    st.subheader("📈 Market Trends")
+    
+    trend_type = st.radio("Trend Breakdown", ["Overall Market", "By Top Sectors"], horizontal=True)
+    
+    if trend_type == "Overall Market":
+        fig_trend = create_trend_with_ma(df)
+        st.plotly_chart(fig_trend, use_container_width=True)
+    else:
+        if 'year_month' in df.columns and 'primary_category' in df.columns:
+            # Get top 5 sectors
+            top_sectors = df['primary_category'].value_counts().nlargest(5).index.tolist()
+            sector_trends = df[df['primary_category'].isin(top_sectors)].groupby(['year_month', 'primary_category']).size().reset_index(name='count')
+            sector_trends['year_month'] = sector_trends['year_month'].astype(str)
+            
+            fig_sector = px.line(sector_trends, x='year_month', y='count', color='primary_category', 
+                                title="Trends by Top 5 Sectors", markers=True)
+            st.plotly_chart(fig_sector, use_container_width=True)
+        else:
+            st.warning("Insufficient data for sector breakdown")
+
+
+def render_recruiter_view(df):
+    st.title("🎯 Recruiter Dashboard")
+    st.info("Talent acquisition view: Hiring velocity, salary benchmarking, and skills.")
+    
+    # KPIs
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Open Positions", f"{len(df):,}")
+    
+    avg_apps = df['apps'].mean() if 'apps' in df.columns else 0
+    col2.metric("Avg Applications", f"{avg_apps:.1f}")
+    
+    # Try to find top company safely
+    top_company = "N/A"
+    if 'postedCompany_name' in df.columns and not df['postedCompany_name'].dropna().empty:
+        try:
+            top_company = df['postedCompany_name'].mode()[0]
+        except:
+            pass
+    elif 'company' in df.columns and not df['company'].dropna().empty:
+         try:
+            top_company = df['company'].mode()[0]
+         except:
+            pass
+            
+    col3.metric("Top Hiring Company", str(top_company)[:20])
+    
+    st.markdown("---")
+    
+    # 1. Salary Benchmarking (Enhanced with Box Plot)
+    st.subheader("💰 Salary Benchmarking")
+    
+    # Check for position levels column
+    pos_col = None
+    if 'positionLevels' in df.columns:
+        pos_col = 'positionLevels'
+    elif 'position' in df.columns:
+        pos_col = 'position'
+        
+    if 'salary' in df.columns and pos_col:
+        try:
+            bench_df = df.copy()
+            
+            # Helper to ensure list
+            def ensure_list(x):
+                if isinstance(x, list): return x
+                if isinstance(x, str): return [x]
+                return []
+                
+            # If positionLevels contains lists, explode them for accurate grouping
+            if bench_df[pos_col].apply(lambda x: isinstance(x, list)).any():
+                 bench_df = bench_df.explode(pos_col)
+            
+            # Filter out tiny groups (<5 samples)
+            counts = bench_df[pos_col].value_counts()
+            valid_pos = counts[counts > 5].index
+            bench_df = bench_df[bench_df[pos_col].isin(valid_pos)]
+            
+            # Create Box Plot for distribution
+            fig_salary = px.box(bench_df, x='salary', y=pos_col, orientation='h', 
+                               title="Salary Distribution by Level", 
+                               color=pos_col)
+            fig_salary.update_layout(showlegend=False)
+            st.plotly_chart(fig_salary, use_container_width=True)
+            
+        except Exception as e:
+            st.error(f"Could not generate salary benchmark: {str(e)}")
+    else:
+        st.write("Salary or Position Level data not available for benchmarking")
+        
+    st.markdown("---")
+    
+    # 2. Skills Demand (Enhanced with Treemap)
+    st.subheader("🔧 Skills Demand")
+    common, emerging = calculate_skill_gaps(df)
+    
+    if common:
+        c1, c2 = st.columns(2)
+        
+        with c1:
+            skills_df = pd.DataFrame(list(common.items()), columns=['Skill', 'Count']).sort_values('Count', ascending=False)
+            fig_skills = px.bar(skills_df.head(10), x='Count', y='Skill', orientation='h', title="Top Skills in Demand")
+            st.plotly_chart(fig_skills, use_container_width=True)
+            
+        with c2:
+            # Treemap for skills
+            fig_tree = px.treemap(skills_df, path=['Skill'], values='Count', 
+                                 title="Skill Demand Overview", color='Count')
+            st.plotly_chart(fig_tree, use_container_width=True)
+    else:
+        st.write("Skills data extraction failed or empty")
+        
+    st.markdown("---")
+    
+    # 3. Hiring Velocity (Sectors)
+    st.subheader("🚀 Hiring Velocity by Sector")
+    if 'primary_category' in df.columns:
+        velocity = df['primary_category'].value_counts().head(10).reset_index()
+        velocity.columns = ['Sector', 'Postings']
+        
+        # Calculate growth rate if possible (simplified: compare last month to previous month)
+        # For now, just show volume and avg salary per sector
+        if 'salary' in df.columns:
+            sector_salary = df.groupby('primary_category')['salary'].mean().reset_index()
+            velocity = velocity.merge(sector_salary, left_on='Sector', right_on='primary_category')
+            
+            fig_vel = px.scatter(velocity, x='Postings', y='salary', size='Postings', color='Sector',
+                                hover_name='Sector', title="Sector Volume vs Avg Salary",
+                                labels={'salary': 'Avg Salary', 'Postings': 'Hiring Volume'})
+            st.plotly_chart(fig_vel, use_container_width=True)
+        else:
+            fig_vel = px.bar(velocity, x='Sector', y='Postings', title="Top Sectors by Volume")
+            st.plotly_chart(fig_vel, use_container_width=True)
+
+def apply_data_quality_rules(df):
+    """
+    Apply data quality cleaning based on SGJOB_Dashboard.py logic,
+    adapted for the standardized columns in app.py.
+    """
+    initial_count = len(df)
+    
+    # 1. Salary Cleaning
+    if 'salary' in df.columns:
+        # Ensure numeric
+        df['salary'] = pd.to_numeric(df['salary'], errors='coerce')
+        # Remove zeros and negatives
+        df = df[df['salary'] > 0]
+        
+        # Cap outliers (0.1% to 99.9%)
+        # Using fixed bounds from SGJOB_Dashboard.py as fallback or in addition
+        SALARY_MAX_THRESHOLD = 50000
+        
+        if len(df) > 100: # Only apply quantile filtering if we have enough data
+            q_low = df['salary'].quantile(0.001)
+            q_high = df['salary'].quantile(0.999)
+            q_high = min(q_high, SALARY_MAX_THRESHOLD)
+            df = df[(df['salary'] >= q_low) & (df['salary'] <= q_high)]
+        else:
+             df = df[df['salary'] <= SALARY_MAX_THRESHOLD]
+
+    # 2. Date Cleaning
+    if 'date_obj' in df.columns:
+        df = df[df['date_obj'].notna()]
+        
+    # 3. Engagement Metrics
+    for col in ['views', 'apps']:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
+            df = df[df[col] >= 0]
+            
+    # 4. Text Cleaning
+    # (Title is used for skills, so let's clean it)
+    text_cols = [c for c in df.columns if 'title' in c.lower()]
+    if text_cols:
+        col = text_cols[0]
+        df[col] = df[col].astype(str).str.strip().str.title()
+        df = df[df[col] != '']
+        df = df[df[col].str.lower() != 'nan']
+        
+    # 5. Category Cleaning
+    if 'primary_category' in df.columns:
+         df['primary_category'] = df['primary_category'].fillna('Other')
+
+    # 6. Remove Duplicates
+    # Use subset to avoid unhashable list error and ignore unique ID
+    try:
+        # Exclude job_id from duplicate check if it exists
+        cols_to_check = [c for c in df.columns if c != 'job_id']
+        df = df.drop_duplicates(subset=cols_to_check)
+    except TypeError:
+        # Fallback: drop duplicates using only primitive type columns
+        # We can hardcode common primitive columns to check
+        safe_cols = [c for c in df.columns if c in [
+            'title', 'Job Title', 'company', 'postedCompany_name', 
+            'salary', 'average_salary', 'date_obj', 'primary_category', 
+            'metadata_newPostingDate', 'metadata_totalNumberOfView'
+        ]]
+        if safe_cols:
+            df = df.drop_duplicates(subset=safe_cols)
+    
+    return df
+
 def main():
     st.set_page_config(page_title="Job Market Dashboard", layout="wide")
     
-    # Load default data first
-    local_path = os.path.join(os.getcwd(), "SGJobData.csv")
-    if os.path.exists(local_path):
-        df = pd.read_csv(local_path)
-    else:
-        st.warning("No CSV provided and `SGJobData.csv` not found in the working directory.")
+    # --- LANDING PAGE: DATASET SELECTION ---
+    if 'df' not in st.session_state:
+        st.session_state.df = None
+
+    if st.session_state.df is None:
+        st.title("📊 Job Market Dashboard")
+        st.markdown("### 👋 Welcome! Please select a dataset to get started.")
+        st.markdown("You can either upload a CSV file or point to a local dataset in the workspace.")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            st.info("📂 **Option 1: Upload File**")
+            uploaded_file = st.file_uploader("Upload CSV", type=["csv"], key="landing_uploader")
+            if uploaded_file is not None:
+                try:
+                    df = pd.read_csv(uploaded_file)
+                    st.session_state.df = df
+                    st.success("Dataset loaded successfully!")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Error loading file: {e}")
+        
+        with col2:
+            st.info("💻 **Option 2: Local File**")
+            default_path = os.path.join(os.getcwd(), "SGJobData.csv")
+            local_path = st.text_input("Enter CSV File Path", value=default_path)
+            if st.button("Load Local Dataset"):
+                if os.path.exists(local_path):
+                    try:
+                        df = pd.read_csv(local_path)
+                        st.session_state.df = df
+                        st.success("Dataset loaded successfully!")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error loading file: {e}")
+                else:
+                    st.error("File not found. Please check the path.")
+        
         st.stop()
+
+    # Load dataframe from session state
+    df = st.session_state.df
+    
+    # Option to reset dataset
+    if st.sidebar.button("🔙 Change Dataset", key="reset_dataset"):
+        st.session_state.df = None
+        st.rerun()
+    # --- END LANDING PAGE ---
+
+    # --- MERGED DASHBOARD NAVIGATION ---
+    st.sidebar.title("Navigation")
+    dashboard_view = st.sidebar.radio("Select Persona", ["Individual (Job Search)", "Government Agency", "Recruiter"])
+    
+    if dashboard_view == "Government Agency":
+        df = prepare_dataframe_for_advanced_views(df)
+        render_government_view(df)
+        return
+        
+    if dashboard_view == "Recruiter":
+        df = prepare_dataframe_for_advanced_views(df)
+        render_recruiter_view(df)
+        return
+    # --- END NAVIGATION ---
 
     st.sidebar.header("Your profile / search filters")
     
@@ -241,9 +793,14 @@ def main():
     # File uploader after the form
     st.sidebar.markdown("---")
     st.sidebar.markdown("Upload or use the local `SGJobData.csv` file in this folder.")
-    uploaded = st.sidebar.file_uploader("Upload CSV (optional)", type=["csv"])
+    uploaded = st.sidebar.file_uploader("Update Dataset (optional)", type=["csv"], key="sidebar_uploader")
     if uploaded is not None:
-        df = pd.read_csv(uploaded)
+        try:
+            df = pd.read_csv(uploaded)
+            st.session_state.df = df # Update session state
+        except Exception as e:
+            st.error(f"Error loading file: {e}")
+            
         # Re-extract job titles for uploaded data
         if 'title' in df.columns:
             import re
