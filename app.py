@@ -99,30 +99,55 @@ def parse_categories(val):
 # ============================================================================
 def extract_primary_category(val):
     """Extract primary category from various formats"""
-    # Handle lists first to avoid ambiguity with pd.isna() on numpy arrays/lists
+    
+    def get_category_from_item(item):
+        """Helper to extract category name from a dict or stringified dict"""
+        if isinstance(item, dict):
+            return item.get('category', 'Other')
+        if isinstance(item, str):
+            item = item.strip()
+            # If it looks like a dict string
+            if item.startswith("{") and "category" in item:
+                try:
+                    import ast
+                    d = ast.literal_eval(item)
+                    if isinstance(d, dict):
+                        return d.get('category', 'Other')
+                except:
+                    pass
+        return str(item)
+
+    # Handle lists (e.g. from parsed JSON)
     if isinstance(val, list):
         if len(val) > 0:
-            return str(val[0])
+            return get_category_from_item(val[0])
         return 'Other'
 
     if pd.isna(val) or val == '':
         return 'Other'
     
-    # If it's a string representation of a list
+    # Handle strings
     if isinstance(val, str):
+        val = val.strip()
         try:
-            # Try to parse as JSON or list
-            if val.startswith('[') and val.endswith(']'):
+            # Try to parse as JSON or Python structure
+            if (val.startswith('[') and val.endswith(']')) or (val.startswith('{') and val.endswith('}')):
+                import ast
                 parsed = ast.literal_eval(val)
+                
                 if isinstance(parsed, list) and len(parsed) > 0:
-                    item = parsed[0]
-                    if isinstance(item, dict):
-                        return item.get('category', 'Other')
-                    return str(item)
-            # Try splitting by common separators
+                    return get_category_from_item(parsed[0])
+                if isinstance(parsed, dict):
+                    return get_category_from_item(parsed)
+            
+            # Try splitting by common separators for plain strings
             for sep in ['|', ';', ',']:
                 if sep in val:
-                    return val.split(sep)[0].strip()
+                    # Check if the split part looks like a dict
+                    part = val.split(sep)[0].strip()
+                    if part.startswith('{'): 
+                        continue # Don't split if it breaks a dict
+                    return part
         except:
             pass
             
@@ -275,6 +300,7 @@ def prepare_dataframe_for_advanced_views(df):
     # 2. Categories / Sector
     if 'primary_category' not in df.columns:
         if '_parsed_categories' in df.columns:
+            # Force re-extraction to ensure clean strings
             df['primary_category'] = df['_parsed_categories'].apply(extract_primary_category)
         elif 'categories' in df.columns:
             df['primary_category'] = df['categories'].apply(extract_primary_category)
@@ -282,9 +308,14 @@ def prepare_dataframe_for_advanced_views(df):
             df['primary_category'] = df['industry']
         else:
             df['primary_category'] = 'Unspecified'
+    else:
+        # If primary_category exists but looks messy (contains dict syntax), re-clean it
+        sample = df['primary_category'].dropna().iloc[0] if not df['primary_category'].dropna().empty else ""
+        if isinstance(sample, str) and ('{' in sample or '[' in sample):
+             df['primary_category'] = df['primary_category'].apply(extract_primary_category)
             
     # 3. Dates
-    date_col = detect_column(df, ["expiryDate", "closing", "deadline", "end_date", "newPostingDate", "postingDate"])
+    date_col = detect_column(df, ["expiryDate", "closing", "deadline", "end_date", "close_date", "apply_by"])
     if date_col:
         df['date_obj'] = pd.to_datetime(df[date_col], errors='coerce')
         df['year'] = df['date_obj'].dt.year
@@ -311,6 +342,72 @@ def prepare_dataframe_for_advanced_views(df):
     df = apply_data_quality_rules(df)
     
     return df
+
+def render_sidebar_filters(df, prefix=""):
+    """
+    Render common filters for advanced views.
+    Returns filtered dataframe.
+    """
+    st.sidebar.markdown("### 🔍 Advanced Filters")
+    
+    filtered_df = df.copy()
+    
+    # 1. Sector Filter
+    if 'primary_category' in df.columns:
+        # Sort sectors and remove empty/invalid ones
+        sectors = sorted([str(s) for s in df['primary_category'].dropna().unique().tolist() if str(s).strip() != ''])
+        selected_sectors = st.sidebar.multiselect(f"Filter by Sector", sectors, key=f"{prefix}_sector")
+        if selected_sectors:
+            filtered_df = filtered_df[filtered_df['primary_category'].isin(selected_sectors)]
+            
+    # 2. Job Title Search
+    title_search = st.sidebar.text_input(f"Filter by Job Title", key=f"{prefix}_title", placeholder="e.g. Data Scientist, Manager")
+    if title_search:
+        # Find title column
+        title_col = None
+        for c in df.columns:
+            if 'title' in c.lower():
+                title_col = c
+                break
+        if title_col:
+            filtered_df = filtered_df[filtered_df[title_col].astype(str).str.contains(title_search, case=False, na=False)]
+
+    # 3. Salary Range
+    if 'salary' in df.columns and not df['salary'].empty:
+        min_sal = int(df['salary'].min())
+        max_sal = int(df['salary'].max())
+        if min_sal < max_sal:
+            sal_range = st.sidebar.slider(f"Salary Range (SGD)", min_sal, max_sal, (min_sal, max_sal), key=f"{prefix}_salary")
+            filtered_df = filtered_df[(filtered_df['salary'] >= sal_range[0]) & (filtered_df['salary'] <= sal_range[1])]
+            
+    return filtered_df
+
+def render_data_quality_metrics():
+    """Render data quality metrics in an expander."""
+    if 'cleaning_log' in st.session_state:
+        log = st.session_state.cleaning_log
+        with st.expander("ℹ️ Data Quality & Cleaning Report", expanded=False):
+            st.markdown("### 🧹 Data Cleaning Summary")
+            
+            # Use metrics for counts
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Initial Records", f"{log.get('initial', 0):,}")
+            c2.metric("Records Removed", f"{log.get('removed', 0):,}", delta_color="inverse")
+            c3.metric("Cleaned Records", f"{log.get('final', 0):,}")
+            
+            # Show detailed breakdown if available
+            if 'breakdown' in log:
+                st.markdown("#### Detailed Breakdown of Removed Records:")
+                breakdown_data = pd.DataFrame(list(log['breakdown'].items()), columns=['Rule', 'Removed Count'])
+                breakdown_data = breakdown_data.sort_values('Removed Count', ascending=False)
+                st.dataframe(breakdown_data, hide_index=True)
+            else:
+                st.markdown("#### Cleaning Rules Applied:")
+                st.markdown("- **Salary:** Removed outliers and non-positive values.")
+                st.markdown("- **Dates:** Removed invalid posting dates.")
+                st.markdown("- **Text:** Standardized job titles and categories.")
+                st.markdown("- **Duplicates:** Removed duplicate job postings.")
+
 
 def render_government_view(df):
     st.title("🏛️ Government Agency Dashboard")
@@ -391,6 +488,9 @@ def render_recruiter_view(df):
     st.title("🎯 Recruiter Dashboard")
     st.info("Talent acquisition view: Hiring velocity, salary benchmarking, and skills.")
     
+    # 🔍 Apply Filters
+    df = render_sidebar_filters(df, prefix="rec")
+    
     # KPIs
     col1, col2, col3 = st.columns(3)
     col1.metric("Open Positions", f"{len(df):,}")
@@ -412,6 +512,9 @@ def render_recruiter_view(df):
             pass
             
     col3.metric("Top Hiring Company", str(top_company)[:20])
+    
+    # Show Data Quality Metrics
+    render_data_quality_metrics()
     
     st.markdown("---")
     
@@ -506,8 +609,10 @@ def apply_data_quality_rules(df):
     adapted for the standardized columns in app.py.
     """
     initial_count = len(df)
+    breakdown = {}
     
     # 1. Salary Cleaning
+    current_count = len(df)
     if 'salary' in df.columns:
         # Ensure numeric
         df['salary'] = pd.to_numeric(df['salary'], errors='coerce')
@@ -515,7 +620,6 @@ def apply_data_quality_rules(df):
         df = df[df['salary'] > 0]
         
         # Cap outliers (0.1% to 99.9%)
-        # Using fixed bounds from SGJOB_Dashboard.py as fallback or in addition
         SALARY_MAX_THRESHOLD = 50000
         
         if len(df) > 100: # Only apply quantile filtering if we have enough data
@@ -525,31 +629,40 @@ def apply_data_quality_rules(df):
             df = df[(df['salary'] >= q_low) & (df['salary'] <= q_high)]
         else:
              df = df[df['salary'] <= SALARY_MAX_THRESHOLD]
+    
+    breakdown['Salary Outliers/Invalid'] = current_count - len(df)
 
     # 2. Date Cleaning
+    current_count = len(df)
     if 'date_obj' in df.columns:
         df = df[df['date_obj'].notna()]
+    breakdown['Invalid Dates'] = current_count - len(df)
         
     # 3. Engagement Metrics
+    current_count = len(df)
     for col in ['views', 'apps']:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
             df = df[df[col] >= 0]
+    breakdown['Invalid Metrics'] = current_count - len(df)
             
     # 4. Text Cleaning
     # (Title is used for skills, so let's clean it)
+    current_count = len(df)
     text_cols = [c for c in df.columns if 'title' in c.lower()]
     if text_cols:
         col = text_cols[0]
         df[col] = df[col].astype(str).str.strip().str.title()
         df = df[df[col] != '']
         df = df[df[col].str.lower() != 'nan']
+    breakdown['Invalid Titles'] = current_count - len(df)
         
     # 5. Category Cleaning
     if 'primary_category' in df.columns:
          df['primary_category'] = df['primary_category'].fillna('Other')
 
     # 6. Remove Duplicates
+    current_count = len(df)
     # Use subset to avoid unhashable list error and ignore unique ID
     try:
         # Exclude job_id from duplicate check if it exists
@@ -565,6 +678,16 @@ def apply_data_quality_rules(df):
         ]]
         if safe_cols:
             df = df.drop_duplicates(subset=safe_cols)
+            
+    breakdown['Duplicates'] = current_count - len(df)
+    
+    # Log cleaning stats to session state
+    st.session_state.cleaning_log = {
+        'initial': initial_count,
+        'final': len(df),
+        'removed': initial_count - len(df),
+        'breakdown': breakdown
+    }
     
     return df
 
